@@ -60,6 +60,8 @@ final class SessionController: ObservableObject {
     static let minimumSteamPool = 640 << 20
     private var dockPoll: Timer?
     private var dockGame: DockGame?
+    /// Set once Madeira Dock's host has ended after the game and the checks in `dockHostFinished` agree the game is over; the launch worker's wait loop reads it.
+    nonisolated private let dockGameOver = SessionFlag()
 
     // MARK: The launch screen's state
 
@@ -68,6 +70,8 @@ final class SessionController: ObservableObject {
     @Published private(set) var launchStep: LaunchStep = .jit
     /// True once a window of the game has put a picture on screen.
     @Published private(set) var launchGameUp = false
+    /// True only when the census really found the game's window (not the starting screen's 360 s fallback).
+    private var gameWindowSeen = false
     private var launchCensusLogged = false
     /// The person asked to look at Steam's own window instead of the launch screen.
     @Published var launchPeeking = false { didSet { if launchPeeking != oldValue { LogStore.shared.log("[launch-screen] peeking at Steam: \(launchPeeking)") } } }
@@ -420,7 +424,7 @@ final class SessionController: ObservableObject {
             return
         }
         monoNeededFor = nil
-        launchCancelled = false; wineStarted = false; launchGameUp = false; launchCensusLogged = false; launchPeeking = false; launchHold = false; restartAdvised = false; launchStep = .jit; launchBegan = Date()
+        launchCancelled = false; wineStarted = false; launchGameUp = false; gameWindowSeen = false; launchCensusLogged = false; launchPeeking = false; launchHold = false; restartAdvised = false; launchStep = .jit; launchBegan = Date()
         launchViaSteam = game.dockAppID != nil && game.launchDirect != true && GameFixes.fix(forSteamAppID: game.dockAppID ?? game.steamAppID)?.alwaysDirect != true
         self.game = game
         activeSettings = LaunchSettings.resolve(for: game)
@@ -829,6 +833,7 @@ final class SessionController: ObservableObject {
                     self.state = .failed(failure)
                 } else if report.result == 0 {
                     self.endDockPolling(); self.dockStatus = nil
+                    self.dockHostFinished(report)
                 } else if report.fields["launch-update-wait"] != nil {
                     // Valve's client says the game needs content it will not fetch on its own (its shared files). Porthole installs them at the next start.
                     UserDefaults.standard.set(true, forKey: Self.needsSharedAppsKey)
@@ -867,6 +872,42 @@ final class SessionController: ObservableObject {
     }
 
     private func endDockPolling() { dockPoll?.invalidate(); dockPoll = nil }
+
+    /// Madeira Dock's host has ended: if the game is over too (DockSessionEnd), the launch worker ends the session instead of waiting for Wine's desktop, which
+    /// outlives the game. env.MADEIRA_DOCK_END_SESSION = 0 turns this off.
+    private func dockHostFinished(_ report: MadeiraDock.Report) {
+        if let reason = DockSessionEnd.firstLook(enabled: SteamSignIn.flag("MADEIRA_DOCK_END_SESSION", default: true), running: state == .running,
+                                                 gameWindowSeen: gameWindowSeen, fields: report.fields) {
+            LogStore.shared.log("[session] Madeira Dock's host ended; the session stays open (\(reason))")
+            return
+        }
+        let framesBefore = madeira_shown_frame_count()
+        LogStore.shared.log("[session] Madeira Dock's host ended after the game; looking again in \(Int(DockSessionEnd.secondLookDelay)) s before ending the session")
+        DispatchQueue.main.asyncAfter(deadline: .now() + DockSessionEnd.secondLookDelay) { [weak self] in
+            guard let self, self.dockGame != nil else { return }
+            if let reason = DockSessionEnd.secondLook(running: self.state == .running, fields: MadeiraDock.pollReport().fields, gameWindow: self.visibleGameWindow(),
+                                                     shownFramesBefore: framesBefore, shownFramesNow: madeira_shown_frame_count()) {
+                LogStore.shared.log("[session] the session stays open: \(reason)")
+                return
+            }
+            // The runtime's own end of a Dock session: explorer's thread posts WM_CLOSE to its desktop, explorer exits, Wine ends its system programs, and the
+            // launch worker sees the program it started end, as for any game. If the desktop does not close, the worker ends the session anyway (desktopCloseWait).
+            LogStore.shared.log("[session] the game and Madeira Dock's host have ended; closing Wine's desktop")
+            self.dockGameOver.set()
+            winios_close_desktop()
+        }
+    }
+
+    /// A shown window of a program under steamapps\common, as the window census (still on in mode 2 after the starting screen) last saw it; nil when there is none.
+    private func visibleGameWindow() -> String? {
+        var windows = [winios_census_window](repeating: winios_census_window(), count: Int(WINIOS_CENSUS_MAX))
+        let count = Int(winios_window_census(&windows, Int32(windows.count)))
+        for var w in windows.prefix(count) where w.visible != 0 {
+            let image = withUnsafePointer(to: &w.image) { $0.withMemoryRebound(to: CChar.self, capacity: Int(WINIOS_CENSUS_IMAGE)) { String(cString: $0) } }
+            if image.contains("\\steamapps\\common\\") { return "\(image) \(w.w)x\(w.h)" }
+        }
+        return nil
+    }
 
     /// Switches JIT on with the method the person chose (Settings > JIT and connection). The app's own tunnel is brought up first for every method:
     /// it stands in for LocalDevVPN, so StikDebug and other tools can reach the device's debug service without another VPN app.
@@ -1136,6 +1177,8 @@ final class SessionController: ObservableObject {
         ws_log_quiet = 1
         PowerManager.shared.start()   // frame cap + eco, before the game draws anything
 
+        dockGameOver.reset()
+        let dockGameOver = dockGameOver
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let log = LogStore.shared
             // Give back the reserved 0x140000000 window when none of the game's programs needs it: the pool then fits in one piece (see ExecutableWindow.swift).
@@ -1296,6 +1339,12 @@ final class SessionController: ObservableObject {
             // seconds after it does, the session counts as over.
             var crashSeen: Date?
             while wine_process_is_running() != 0 {
+                // A Steam game started through Madeira Dock: the program this session started is Wine's desktop, which outlives the game. dockHostFinished asks it
+                // to close; one that has not closed after a while no longer holds the session (what is left of Wine ends with the app).
+                if let since = dockGameOver.setAt, Date().timeIntervalSince(since) > DockSessionEnd.desktopCloseWait {
+                    DispatchQueue.main.async { LogStore.shared.log("[session] Wine's desktop did not close within \(Int(DockSessionEnd.desktopCloseWait)) s; the session is over anyway (Wine's programs stay until Porthole closes)", level: .error) }
+                    break
+                }
                 var status: UInt32 = 0
                 if wine_crash_exit_status(&status) != 0 {
                     if crashSeen == nil {
@@ -1336,6 +1385,9 @@ final class SessionController: ObservableObject {
                     MadeiraDock.cleanup(); SteamStore.shared.dockEnded()
                 }
                 winios_window_census_enable(0)   // the late restore of windows first shown minimized (PR 243) ends with the session
+                // Ended after Madeira Dock's host (dockHostFinished): the desktop's view sits on the app's window above everything and keeps its last picture (or the
+                // whole desktop, if it did not close), taking the touches meant for the library. Hidden here; the next session starts in a fresh app.
+                if dockGameOver.isSet { _ = winios_compositor_set_hidden(1) }
                 self?.state = .ended
             }
         }
@@ -1468,6 +1520,7 @@ extension SessionController {
         }
         if found || waited > 360 {
             launchGameUp = true
+            gameWindowSeen = found
             LogStore.shared.log("[launch] \(found ? "the game's window is up" : "no game window seen; showing the screen anyway") after \(Int(waited)) s")
             stopLaunchWatch(keepRestoring: found)
         }
@@ -1485,4 +1538,15 @@ extension SessionController {
         if parts.count > 1 { parts.removeLast() }
         return parts.joined(separator: "\\") + "\\"
     }
+}
+
+/// A moment set on one thread and read on another (the launch worker's wait loop).
+final class SessionFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var at: Date?
+    /// When it was set; nil while it is not.
+    var setAt: Date? { lock.lock(); defer { lock.unlock() }; return at }
+    var isSet: Bool { setAt != nil }
+    func set() { lock.lock(); at = Date(); lock.unlock() }
+    func reset() { lock.lock(); at = nil; lock.unlock() }
 }
