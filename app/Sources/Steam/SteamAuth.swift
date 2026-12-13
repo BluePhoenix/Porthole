@@ -502,12 +502,14 @@ final class SteamAccount {
     /// Returns true when the sign-in should be forgotten now.
     func confirmedRefusal(_ error: SteamAPIError, now: Date = Date()) -> Bool {
         guard error.isSessionOver else { return false }
+        // Whether the token had simply run out or Steam cancelled it early (a password change, a removed device) shows in its own expiry.
+        let expiry = session.flatMap { SteamJWT.expiry($0.refreshToken) }.map { "token expiry \(Int($0.timeIntervalSince1970))" } ?? "token expiry unknown"
         if let first = firstRefusal, now.timeIntervalSince(first) >= Self.refusalRetryDelay * 0.9, now.timeIntervalSince(first) < 600 {
-            SteamLog.event("Steam: the saved sign-in was refused again (\(error.logText)); signing out.")
+            SteamLog.event("Steam: the saved sign-in was refused again (\(error.logText), \(expiry)); signing out.")
             return true
         }
         firstRefusal = now
-        SteamLog.event("Steam: the saved sign-in was refused (\(error.logText)); keeping it and asking once more.")
+        SteamLog.event("Steam: the saved sign-in was refused (\(error.logText), \(expiry)); keeping it and asking once more.")
         return false
     }
 

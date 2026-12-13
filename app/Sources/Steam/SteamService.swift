@@ -23,8 +23,17 @@ final class SteamService {
 
     init() {
         // The Steam code reports into the app's log (from any thread).
-        SteamLog.sink = { text in DispatchQueue.main.async { LogStore.shared.log(text) } }
+        // Lines about the sign-in itself (refused, forgotten, not kept) also go to the sign-in history, which outlives the log.
+        SteamLog.sink = { text in
+            DispatchQueue.main.async {
+                LogStore.shared.log(text)
+                if text.contains("sign-in") { SteamSignInHistory.note(text) }
+            }
+        }
         account = SteamAccount(api: api, store: KeychainSteamSessionStore(service: BuildIdentity.keychainService + ".steam"))
+        if let session = account.session {
+            LogStore.shared.log("[steam] signed in; \(SteamSignInHistory.validity(of: session.refreshToken))")
+        }
     }
 
     // MARK: Who is signed in
@@ -39,13 +48,15 @@ final class SteamService {
     func adopt(_ session: SteamAccountSession) {
         closeConnection()
         account.adopt(session)
+        SteamSignInHistory.note("signed in; \(SteamSignInHistory.validity(of: session.refreshToken))")
         suspended = false
         NotificationCenter.default.post(name: SteamSignIn.didChange, object: nil)
     }
 
-    func signOut() {
+    func signOut(reason: String = "signed out by hand") {
         closeConnection()
         account.signOut()
+        SteamSignInHistory.note(reason)
         NotificationCenter.default.post(name: SteamSignIn.didChange, object: nil)
     }
 
@@ -76,14 +87,15 @@ final class SteamService {
         let text = (error as? SteamContentError)?.message ?? ""
         guard text.contains("Sign in for downloads again") || text.contains("sign-in for downloads has expired") else { return }
         let now = Date()
+        let tokenValidity = account.session.map { SteamSignInHistory.validity(of: $0.refreshToken) } ?? "no saved sign-in"
         if let first = firstLogonRefusal, now.timeIntervalSince(first) >= 5, now.timeIntervalSince(first) < 600 {
-            SteamLog.event("Steam: the saved sign-in was refused again on logon; signing out.")
+            SteamLog.event("Steam: the saved sign-in was refused again on logon (\(text); \(tokenValidity)); signing out.")
             firstLogonRefusal = nil
-            signOut()
+            signOut(reason: "signed out after two refusals on logon")
             return
         }
         if firstLogonRefusal == nil || now.timeIntervalSince(firstLogonRefusal!) >= 600 { firstLogonRefusal = now }
-        SteamLog.event("Steam: the saved sign-in was refused on logon; keeping it for now.")
+        SteamLog.event("Steam: the saved sign-in was refused on logon (\(text); \(tokenValidity)); keeping it for now.")
     }
 
     /// Games and downloads leave Steam's servers alone while a Dock launch has Valve's client signed in.
