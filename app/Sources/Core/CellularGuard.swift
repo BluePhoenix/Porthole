@@ -316,8 +316,21 @@ final class CellularGuard {
         let copy = FileManager.default.temporaryDirectory.appendingPathComponent("\(name).shortcut")
         try? FileManager.default.removeItem(at: copy)
         guard (try? FileManager.default.copyItem(at: source, to: copy)) != nil else { return }
+        // Choosing Shortcuts in the first sheet leaves for the Shortcuts app, and that sheet's completion runs while Porthole is in the background: the second sheet
+        // waits until the person is back (it was dropped here before, so only the "off" shortcut was ever offered).
+        guard UIApplication.shared.applicationState == .active else {
+            var token: NSObjectProtocol?
+            token = NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                if let token { NotificationCenter.default.removeObserver(token) }
+                Task { @MainActor in try? await Task.sleep(for: .milliseconds(500)); self?.share(name, then: next) }
+            }
+            return
+        }
         guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first(where: { $0.activationState == .foregroundActive }),
-              var top = scene.keyWindow?.rootViewController else { return }
+              var top = scene.keyWindow?.rootViewController else {
+            LogStore.shared.log("[cellular] could not show the share sheet for \u{201C}\(name)\u{201D}: no window on screen", level: .error)
+            return
+        }
         while let presented = top.presentedViewController { top = presented }
         let sheet = UIActivityViewController(activityItems: [copy], applicationActivities: nil)
         sheet.completionWithItemsHandler = { _, _, _, _ in
