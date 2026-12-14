@@ -1018,6 +1018,75 @@ do {
     check((try? Data(contentsOf: saves.appendingPathComponent("main.zip.porthole-backup"))) == Data("synced again".utf8) && (try? Data(contentsOf: saves.appendingPathComponent("main.zip.1.porthole-backup"))) == Data("synced earlier".utf8), "cloud: a second overwrite keeps the first backup too")
     try? fm.removeItem(at: syncRecord)
 
+    // Valve's client's index (remotecache.vdf): files saved through Steam's API are seen by the game only once listed there. The text is shaped like AIR's index on a device
+    // (made-up checksum and times): the client had dropped the downloaded saves and listed only the config.dat the game wrote afterwards.
+    let airIndex = """
+    "2983250"
+    {
+    	"ChangeNumber"		"0"
+    	"OSType"		"0"
+    	"config.dat"
+    	{
+    		"root"		"0"
+    		"size"		"186"
+    		"localtime"		"1790000050"
+    		"time"		"1790000050"
+    		"remotetime"		"0"
+    		"sha"		"cccccccccccccccccccccccccccccccccccccccc"
+    		"syncstate"		"3"
+    		"persiststate"		"0"
+    		"platformstosync2"		"-1"
+    	}
+    }
+    """
+    let airConfig = SteamRemoteCache.Entry(name: "config.dat", size: 186, sha1: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", cloudTime: 1_790_000_000, localTime: 1_790_000_000)
+    let airSave = SteamRemoteCache.Entry(name: "data000.dat", size: 19669, sha1: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", cloudTime: 1_790_000_100, localTime: 1_790_000_100)
+    // config.dat differs from the cloud (the game wrote it here), so SteamCloudSync never passes it; only files identical to the cloud copy are.
+    let airMerged = SteamRemoteCache.merged(existing: airIndex, appID: 2983250, files: [airSave])
+    let airParsed = airMerged.flatMap(SteamVDF.parse)?["2983250"] as? [String: Any]
+    check(airParsed != nil, "remotecache: the merged index still reads as an index")
+    let airSaveEntry = airParsed?["data000.dat"] as? [String: Any]
+    check(airSaveEntry?["sha"] as? String == airSave.sha1 && airSaveEntry?["size"] as? String == "19669" && airSaveEntry?["syncstate"] as? String == "1" && airSaveEntry?["remotetime"] as? String == "1790000100" && airSaveEntry?["root"] as? String == "0", "remotecache: a downloaded save is listed as in sync, with its size, checksum and cloud time")
+    let airConfigEntry = airParsed?["config.dat"] as? [String: Any]
+    check(airConfigEntry?["sha"] as? String == "cccccccccccccccccccccccccccccccccccccccc" && airConfigEntry?["syncstate"] as? String == "3", "remotecache: an entry the client already has (a save the game wrote here) stays as it was")
+    check(airParsed?["changenumber"] as? String == "0" && airParsed?["ostype"] as? String == "0", "remotecache: the change number and the rest are kept")
+    check(airMerged.map { $0.hasPrefix(airIndex.components(separatedBy: "\n").dropLast().joined(separator: "\n")) } == true, "remotecache: the client's text is kept byte for byte; entries are only added at the end")
+    check(airMerged.flatMap { SteamRemoteCache.merged(existing: $0, appID: 2983250, files: [airSave]) } == nil, "remotecache: a second merge changes nothing")
+    let sameConfig = SteamRemoteCache.Entry(name: "Config.DAT", size: 186, sha1: "cccccccccccccccccccccccccccccccccccccccc", cloudTime: 1, localTime: 1)
+    check(SteamRemoteCache.merged(existing: airIndex, appID: 2983250, files: [sameConfig]) == nil, "remotecache: an entry whose checksum already matches stays as the client wrote it (names compared without case)")
+    // Porthole replaced config.dat with a newer cloud copy since the client wrote its entry: the entry is rewritten to describe the file now on disk.
+    let restale = SteamRemoteCache.merged(existing: airIndex, appID: 2983250, files: [airConfig])
+    let restaleEntry = (restale.flatMap(SteamVDF.parse)?["2983250"] as? [String: Any])?["config.dat"] as? [String: Any]
+    check(restaleEntry?["sha"] as? String == airConfig.sha1 && restaleEntry?["syncstate"] as? String == "1" && restaleEntry?["remotetime"] as? String == "1790000000", "remotecache: a stale entry for a file replaced by its cloud copy is rewritten as synced")
+    check(restale.map { $0.components(separatedBy: "\"config.dat\"").count == 2 } == true && restale.map { $0.contains("cccccccc") } == false, "remotecache: rewritten in place, not listed twice")
+    check(SteamRemoteCache.merged(existing: airIndex, appID: 2983250, files: [SteamRemoteCache.Entry(name: "a\\b", size: 1, sha1: "c", cloudTime: 1, localTime: 1), SteamRemoteCache.Entry(name: "a\"b", size: 1, sha1: "c", cloudTime: 1, localTime: 1)]) == nil, "remotecache: a name that cannot be written safely is skipped")
+    check(SteamRemoteCache.merged(existing: "not an index {", appID: 2983250, files: [airSave]) == nil && SteamRemoteCache.merged(existing: airIndex, appID: 1, files: [airSave]) == nil, "remotecache: text that is not this game's index is left alone")
+    let freshIndex = SteamRemoteCache.merged(existing: nil, appID: 2983250, files: [airSave]).flatMap(SteamVDF.parse)?["2983250"] as? [String: Any]
+    check(freshIndex?["data000.dat"] != nil && freshIndex?["changenumber"] as? String == "0", "remotecache: with no index yet, one is made")
+
+    // End to end: saves listed without a root land in Steam's per-game folder and in the index next to it, so Valve's client offers them to the game.
+    var apiBody = PBWriter(); apiBody.varint(1, 34)
+    var apiServed: [String: Data] = [:]
+    for name in ["config.dat", "data000.dat", "data000.info"] {
+        let bytes = Data((name + " contents").utf8)
+        apiServed[name] = bytes; apiBody.message(2, fileEntry(name, sha: sha1(bytes), time: 1_790_000_000, size: bytes.count))
+    }
+    let api = SlowCloud(list: SteamCloudMessages.parseChangelist(apiBody.data)!, served: apiServed)
+    let apiDrive = root.appendingPathComponent("cloud-api/drive_c")
+    try? fm.createDirectory(at: apiDrive.appendingPathComponent("users/mobile"), withIntermediateDirectories: true)
+    let apiRemote = SteamCloudLocation.defaultRemoteFolder(driveC: apiDrive, account: "42", appID: 2983250)!
+    let apiReport = (try? await SteamCloudSync.downloadMissing(appID: 2983250, transport: api, driveC: apiDrive, defaultRemote: apiRemote)) ?? SteamCloudReport()
+    let apiIndexURL = apiRemote.deletingLastPathComponent().appendingPathComponent("remotecache.vdf")
+    let apiIndex = (try? String(contentsOf: apiIndexURL, encoding: .utf8)).flatMap(SteamVDF.parse)?["2983250"] as? [String: Any]
+    check(apiReport.downloaded.count == 3 && fm.fileExists(atPath: apiRemote.appendingPathComponent("data000.dat").path), "remotecache: API saves are downloaded into the remote folder (\(apiReport.summary))")
+    check(apiIndex?["data000.dat"] != nil && apiIndex?["data000.info"] != nil && apiIndex?["config.dat"] != nil && apiIndex?["changenumber"] as? String == "0", "remotecache: and listed in Valve's client's index")
+    let apiIndexText = try? String(contentsOf: apiIndexURL, encoding: .utf8)
+    _ = try? await SteamCloudSync.downloadMissing(appID: 2983250, transport: api, driveC: apiDrive, defaultRemote: apiRemote)
+    check((try? String(contentsOf: apiIndexURL, encoding: .utf8)) == apiIndexText, "remotecache: a second run leaves the index as it was")
+    check(!fm.fileExists(atPath: apiIndexURL.path + ".porthole-backup"), "remotecache: no backup when Porthole made the index itself")
+    let rootedIndex = root.appendingPathComponent("cloud-many/drive_c/Program Files (x86)/Steam/userdata")
+    check(!fm.fileExists(atPath: rootedIndex.path), "remotecache: files with a root (AppData and so on) never touch an index")
+
     try? fm.removeItem(at: saves.appendingPathComponent("main.zip"))
     cloud.served[names.main] = Data(repeating: 7, count: 5000)          // wrong bytes
     report = (try? await SteamCloudSync.downloadMissing(appID: 427520, transport: cloud, driveC: driveC)) ?? SteamCloudReport()

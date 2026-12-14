@@ -299,6 +299,7 @@ enum SteamCloudSync {
         // What has to be fetched is worked out first (cheap checks on the device, in order); the fetches then run several at a time, since each file is small.
         struct Job { var file: SteamCloudFile; var full: String; var dest: URL; var backup: URL? }
         var jobs: [Job] = []
+        var inPlace: [(file: SteamCloudFile, full: String, dest: URL)] = []     // matching the cloud after this sync (for SteamRemoteCache)
         for (file, full) in wanted.map({ (file: $0.file, full: $0.full) }) {
             guard let dest = SteamCloudLocation.localURL(for: full, driveC: driveC, windowsUser: user, installFolder: installFolder, defaultRemote: defaultRemote) else {
                 report.skipped.append(full); note(file, full, "skipped (no place for it on this device)"); continue
@@ -307,7 +308,7 @@ enum SteamCloudSync {
             var backup: URL?
             if fm.fileExists(atPath: dest.path) {
                 let have = sha1(of: dest)
-                if let have, have == file.sha1 { report.upToDate += 1; ledger.files[full] = SteamCloudLedger.hex(have); note(file, full, "already current"); continue }
+                if let have, have == file.sha1 { report.upToDate += 1; ledger.files[full] = SteamCloudLedger.hex(have); inPlace.append((file, full, dest)); note(file, full, "already current"); continue }
                 // The record of the last sync tells a change made here from a change made in the cloud: only a file that is unchanged here is replaced. Without a record
                 // (or when this file cannot be read) the dates decide, as they always did.
                 let modified = ((try? fm.attributesOfItem(atPath: dest.path)[.modificationDate]) as? Date)?.timeIntervalSince1970 ?? 0
@@ -359,7 +360,7 @@ enum SteamCloudSync {
         }
         for (i, job) in jobs.enumerated() {
             switch results[i] {
-            case .downloaded(let n)?: report.downloaded.append(job.full); report.bytes += n; ledger.files[job.full] = SteamCloudLedger.hex(job.file.sha1); note(job.file, job.full, "downloaded \(n) B")
+            case .downloaded(let n)?: report.downloaded.append(job.full); report.bytes += n; ledger.files[job.full] = SteamCloudLedger.hex(job.file.sha1); inPlace.append((job.file, job.full, job.dest)); note(job.file, job.full, "downloaded \(n) B")
             case .skipped(let why)?: report.skipped.append(job.full); note(job.file, job.full, why)
             case .failed(let why)?: report.failed.append(job.full); note(job.file, job.full, why)
             case .none: report.failed.append(job.full)
@@ -367,6 +368,18 @@ enum SteamCloudSync {
         }
         if report.failed.isEmpty { ledger.change = list.currentChange }
         ledger.save(to: ledgerURL)
+        // Files saved through Steam's API are only seen by the game once Valve's client lists them in its index (SteamRemoteCache).
+        if let defaultRemote {
+            let entries: [SteamRemoteCache.Entry] = inPlace.compactMap { item in
+                let (root, relative) = SteamCloudLocation.split(item.full)
+                guard root.isEmpty else { return nil }
+                let modified = ((try? fm.attributesOfItem(atPath: item.dest.path)[.modificationDate]) as? Date)?.timeIntervalSince1970 ?? TimeInterval(item.file.timestamp)
+                return .init(name: relative, size: item.file.size, sha1: SteamCloudLedger.hex(item.file.sha1), cloudTime: item.file.timestamp, localTime: UInt64(max(0, modified)))
+            }
+            if let listed = SteamRemoteCache.update(remote: defaultRemote, appID: appID, files: entries, fileManager: fm) {
+                SteamLog.event("[cloud] app=\(appID) Valve's client's index (remotecache.vdf): \(listed) file(s) listed as in sync with the cloud")
+            }
+        }
         SteamLog.event("[cloud] app=\(appID) change=\(list.currentChange): \(report.summary)")
         return report
     }
